@@ -1,3 +1,4 @@
+import gc
 import io
 import zipfile
 from pathlib import Path
@@ -5,7 +6,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageOps
 from rembg import remove, new_session
 
 
@@ -15,9 +16,42 @@ ALPHA_THRESHOLD = 12
 EDGE_BLUR = 1.2
 MODEL_NAME = "isnet-general-use"
 
+# Cloud safety: very large images can crash Streamlit Cloud.
+MAX_INPUT_DIMENSION = 1800
+MAX_OUTPUT_DIMENSION = 2200
+
+
 @st.cache_resource
 def load_session(model_name: str):
     return new_session(model_name)
+
+
+def resize_for_processing(img: Image.Image, max_dimension: int) -> Image.Image:
+    img = ImageOps.exif_transpose(img)
+
+    width, height = img.size
+    largest_side = max(width, height)
+
+    if largest_side <= max_dimension:
+        return img
+
+    scale = max_dimension / largest_side
+    new_size = (
+        int(width * scale),
+        int(height * scale),
+    )
+
+    return img.resize(new_size, Image.LANCZOS)
+
+
+def image_to_input_bytes(img: Image.Image) -> bytes:
+    buffer = io.BytesIO()
+
+    # JPEG is smaller/faster for rembg input than PNG.
+    rgb = img.convert("RGB")
+    rgb.save(buffer, format="JPEG", quality=95, optimize=True)
+
+    return buffer.getvalue()
 
 
 def refine_alpha(img: Image.Image) -> Image.Image:
@@ -56,11 +90,31 @@ def trim_and_pad(img: Image.Image, padding: int) -> Image.Image:
 
     img = img.crop(bbox)
 
-    w, h = img.size
-    canvas = Image.new("RGBA", (w + padding * 2, h + padding * 2), (255, 255, 255, 0))
+    width, height = img.size
+    canvas = Image.new(
+        "RGBA",
+        (width + padding * 2, height + padding * 2),
+        (255, 255, 255, 0),
+    )
     canvas.paste(img, (padding, padding), img)
 
     return canvas
+
+
+def limit_output_size(img: Image.Image, max_dimension: int) -> Image.Image:
+    width, height = img.size
+    largest_side = max(width, height)
+
+    if largest_side <= max_dimension:
+        return img
+
+    scale = max_dimension / largest_side
+    new_size = (
+        int(width * scale),
+        int(height * scale),
+    )
+
+    return img.resize(new_size, Image.LANCZOS)
 
 
 def make_preview(img: Image.Image) -> Image.Image:
@@ -68,12 +122,21 @@ def make_preview(img: Image.Image) -> Image.Image:
     return Image.alpha_composite(bg, img).convert("RGB")
 
 
-def process_image(uploaded_file, model_name: str, padding: int, use_alpha_matting: bool):
+def process_image(
+    uploaded_file,
+    model_name: str,
+    padding: int,
+    use_alpha_matting: bool,
+):
     session = load_session(model_name)
-    data = uploaded_file.read()
+
+    source_img = Image.open(uploaded_file).convert("RGB")
+    source_img = resize_for_processing(source_img, MAX_INPUT_DIMENSION)
+
+    input_bytes = image_to_input_bytes(source_img)
 
     result = remove(
-        data,
+        input_bytes,
         session=session,
         alpha_matting=use_alpha_matting,
         alpha_matting_foreground_threshold=240,
@@ -84,16 +147,17 @@ def process_image(uploaded_file, model_name: str, padding: int, use_alpha_mattin
     img = Image.open(io.BytesIO(result)).convert("RGBA")
     img = refine_alpha(img)
     img = trim_and_pad(img, padding)
+    img = limit_output_size(img, MAX_OUTPUT_DIMENSION)
 
     alpha = np.array(img.getchannel("A"))
     coverage = np.count_nonzero(alpha > 10) / alpha.size
 
-    return img, coverage
+    return img, coverage, source_img.size
 
 
 def image_to_png_bytes(img: Image.Image) -> bytes:
     buffer = io.BytesIO()
-    img.save(buffer, format="PNG")
+    img.save(buffer, format="PNG", optimize=True)
     return buffer.getvalue()
 
 
@@ -103,8 +167,10 @@ st.title("Image Background Remover")
 
 st.sidebar.header("Settings")
 
+st.sidebar.caption(f"Model: {MODEL_NAME}")
+
 use_alpha_matting = st.sidebar.checkbox(
-    "Use alpha matting — slower, better edges",
+    "Use alpha matting — slower, higher memory",
     value=False,
 )
 
@@ -125,6 +191,12 @@ uploaded_files = st.file_uploader(
 if uploaded_files:
     st.info(f"{len(uploaded_files)} image(s) uploaded.")
 
+    if len(uploaded_files) > 5:
+        st.warning(
+            "For Streamlit Cloud stability, process 1–5 images at a time. "
+            "Large batches are more likely to run out of memory."
+        )
+
     if st.button("Process images", use_container_width=True):
         processed_files = []
 
@@ -137,25 +209,34 @@ if uploaded_files:
             status.info(f"Processing {index} of {total_files}: {uploaded_file.name}")
             st.subheader(uploaded_file.name)
 
+            original = None
+            processed = None
+            preview = None
+            png_bytes = None
+
             try:
                 original = Image.open(uploaded_file).convert("RGB")
+                original = ImageOps.exif_transpose(original)
+                original_preview = resize_for_processing(original, 900)
+
                 uploaded_file.seek(0)
 
                 with st.spinner(f"Removing background from {uploaded_file.name}..."):
-                    processed, coverage = process_image(
+                    processed, coverage, processing_size = process_image(
                         uploaded_file,
                         MODEL_NAME,
                         padding,
                         use_alpha_matting,
-)
+                    )
 
                 preview = make_preview(processed)
 
                 col1, col2 = st.columns(2)
 
                 with col1:
-                    st.caption("Original")
-                    st.image(original, width=350)
+                    st.caption("Original preview")
+                    st.image(original_preview, width=350)
+                    st.caption(f"Processing size: {processing_size[0]} × {processing_size[1]} px")
 
                 with col2:
                     st.caption(f"Processed preview — coverage: {coverage:.1%}")
@@ -174,7 +255,7 @@ if uploaded_files:
                     data=png_bytes,
                     file_name=output_name,
                     mime="image/png",
-                    key=f"download_{uploaded_file.name}",
+                    key=f"download_{uploaded_file.name}_{index}",
                     use_container_width=True,
                 )
 
@@ -182,6 +263,13 @@ if uploaded_files:
 
             except Exception as e:
                 st.error(f"Failed to process {uploaded_file.name}: {e}")
+
+            finally:
+                del original
+                del processed
+                del preview
+                del png_bytes
+                gc.collect()
 
             progress.progress(index / total_files)
 
@@ -192,8 +280,8 @@ if uploaded_files:
             zip_buffer = io.BytesIO()
 
             with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
-                for filename, png_bytes in processed_files:
-                    zip_file.writestr(filename, png_bytes)
+                for filename, file_bytes in processed_files:
+                    zip_file.writestr(filename, file_bytes)
 
             st.subheader("Download All")
 
