@@ -13,7 +13,7 @@ PADDING = 40
 MIN_OBJECT_AREA = 500
 ALPHA_THRESHOLD = 12
 EDGE_BLUR = 1.2
-
+MODEL_NAME = "isnet-general-use"
 
 @st.cache_resource
 def load_session(model_name: str):
@@ -103,15 +103,6 @@ st.title("Image Background Remover")
 
 st.sidebar.header("Settings")
 
-model_name = st.sidebar.selectbox(
-    "Pick a model",
-    [
-        "isnet-general-use",
-        "u2net",
-        "u2netp",
-    ],
-)
-
 use_alpha_matting = st.sidebar.checkbox(
     "Use alpha matting — slower, better edges",
     value=False,
@@ -153,10 +144,10 @@ if uploaded_files:
                 with st.spinner(f"Removing background from {uploaded_file.name}..."):
                     processed, coverage = process_image(
                         uploaded_file,
-                        model_name,
+                        MODEL_NAME,
                         padding,
                         use_alpha_matting,
-                    )
+)
 
                 preview = make_preview(processed)
 
