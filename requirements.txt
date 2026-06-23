@@ -1,5 +1,6 @@
-streamlit>=1.45.0
-pillow>=10.0.0
-rembg>=2.0.50
-numpy>=1.26.0
-onnxruntime>=1.18.0
+streamlit
+rembg[cpu]
+onnxruntime
+opencv-python-headless
+numpy
+Pillow
